@@ -1,31 +1,46 @@
+package com.mycompany.chatlocal;
+
 import java.io.*;
 import java.net.*;
 import java.util.List;
+import java.util.Scanner;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 public class ChatServer {
-    // Lista thread-safe para guardar a saída de todos os clientes conectados
     private static final List<PrintWriter> clientes = new CopyOnWriteArrayList<>();
+    private static String tokenEsperado;
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         int porta = 8080;
-        System.out.println("Servidor de chat rodando na porta " + porta + "...");
+        String chaveSala;
+
+        if (args.length > 0 && !args[0].isBlank()) {
+            chaveSala = args[0].trim();
+        } else {
+            System.out.print("Digite a senha da sala (ou Enter para padrao): ");
+            Scanner scanner = new Scanner(System.in);
+            String digitada = scanner.nextLine();
+            chaveSala = (digitada != null && !digitada.isBlank()) ? digitada.trim() : "chave-padrao-local";
+        }
+
+        tokenEsperado = CryptoUtil.tokenAutenticacao(chaveSala);
+
+        System.out.println("Sala privada iniciada na porta " + porta + " (sem log de mensagens).");
 
         try (ServerSocket serverSocket = new ServerSocket(porta)) {
             while (true) {
                 Socket socket = serverSocket.accept();
-                // Dispara uma nova thread para cada cliente conectado
                 new Thread(new ClientHandler(socket)).start();
             }
         } catch (IOException e) {
-            System.err.println("Erro no servidor: " + e.getMessage());
+            System.err.println("Falha ao iniciar servidor.");
         }
     }
 
-    private static void broadcast(String mensagem, PrintWriter remetente) {
+    private static void broadcast(String payload, PrintWriter remetente) {
         for (PrintWriter cliente : clientes) {
             if (cliente != remetente) {
-                cliente.println(mensagem);
+                cliente.println(payload);
             }
         }
     }
@@ -33,50 +48,62 @@ public class ChatServer {
     private static class ClientHandler implements Runnable {
         private final Socket socket;
         private PrintWriter out;
-        private String nome = "Anônimo";
 
-        public ClientHandler(Socket socket) {
+        ClientHandler(Socket socket) {
             this.socket = socket;
         }
 
         @Override
         public void run() {
             try (
-                BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
-                PrintWriter writer = new PrintWriter(socket.getOutputStream(), true)
+                BufferedReader in = new BufferedReader(
+                    new InputStreamReader(socket.getInputStream(), "UTF-8")
+                );
+                PrintWriter writer = new PrintWriter(
+                    new OutputStreamWriter(socket.getOutputStream(), "UTF-8"), true
+                )
             ) {
+                // Linha 1: AUTH|<token>
+                // Linha 2: apelido
+                String authLine = in.readLine();
+                String apelido = in.readLine();
+
+                if (authLine == null || !authLine.startsWith("AUTH|")) {
+                    return;
+                }
+                String tokenRecebido = authLine.substring("AUTH|".length()).trim();
+                if (!tokenEsperado.equals(tokenRecebido)) {
+                    writer.println("ERR|CHAVE_INVALIDA");
+                    return;
+                }
+
+                writer.println("OK");
                 this.out = writer;
                 clientes.add(out);
 
-                // A primeira linha enviada pelo cliente será o nome dele
-                String primeiroInput = in.readLine();
-                if (primeiroInput != null && !primeiroInput.isBlank()) {
-                    this.nome = primeiroInput.trim();
-                }
+                String nomeLimpo = (apelido != null && !apelido.isBlank()) ? apelido.trim() : "Membro";
+                broadcast("SYSTEM|" + nomeLimpo + " entrou na sala.", out);
 
-                System.out.println(">> " + nome + " entrou no chat.");
-                broadcast(">> " + nome + " entrou na sala.", out);
-
-                String mensagem;
-                while ((mensagem = in.readLine()) != null) {
-                    if (mensagem.equalsIgnoreCase("/sair")) {
+                String linha;
+                while ((linha = in.readLine()) != null) {
+                    if (linha.equals("CMD|SAIR")) {
                         break;
                     }
-                    String formatada = "[" + nome + "]: " + mensagem;
-                    System.out.println(formatada);
-                    broadcast(formatada, out);
+                    if (linha.startsWith("MSG|")) {
+                        broadcast(linha, out);
+                    }
                 }
-            } catch (IOException e) {
-                System.out.println("Conexão perdida com " + nome);
+
+                broadcast("SYSTEM|" + nomeLimpo + " saiu da sala.", out);
+            } catch (IOException ignored) {
             } finally {
                 if (out != null) {
                     clientes.remove(out);
                 }
-                broadcast("<< " + nome + " saiu da sala.", out);
-                System.out.println("<< " + nome + " desconectou.");
                 try {
                     socket.close();
-                } catch (IOException ignored) {}
+                } catch (IOException ignored) {
+                }
             }
         }
     }
